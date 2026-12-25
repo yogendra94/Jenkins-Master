@@ -32,3 +32,5 @@ def check_number():
 # Run script if the current module is '__main__'
 if __name__ == "__main__":
     app.run(debug=True)
+
+print("taking ownershi of code")
