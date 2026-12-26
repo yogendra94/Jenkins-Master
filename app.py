@@ -31,6 +31,5 @@ def check_number():
 
 # Run script if the current module is '__main__'
 if __name__ == "__main__":
-    app.run(debug=True)
-
+    app.run(host="0.0.0.0", port=5000, debug=False)
 print("Server is running...")
