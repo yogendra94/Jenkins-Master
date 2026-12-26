@@ -1,0 +1,206 @@
+
+pipeline {
+    agent {
+        label 'linux'
+    }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+    }
+
+    triggers {
+        githubPush()
+    }
+
+    environment {
+        AWS_REGION = 'eu-north-1'
+        ECR_REPOSITORY = 'flask-hello-world'
+        ECS_CLUSTER = 'flask-ecs-cluster'
+        ECS_SERVICE = 'flask-hello-world-service'
+        TASK_FAMILY = 'flask-hello-world'
+        CONTAINER_NAME = 'flask-hello-world'
+        EMAIL_TO = 'yogendraamarji7@gmail.com'
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Linting') {
+            steps {
+                sh '''
+                    python3 -m venv .venv
+                    .venv/bin/pip install -r requirements.txt flake8
+                    .venv/bin/flake8 app.py test.py --max-line-length=120
+                '''
+            }
+        }
+
+        stage('Unit Testing') {
+            steps {
+                sh '.venv/bin/python -m unittest discover -s . -p "test.py" -v'
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    env.ACCOUNT_ID = sh(
+                        script: """
+                            aws sts get-caller-identity --output json |
+                            python3 -c "import sys,json; print(json.load(sys.stdin)['Account'])"
+                        """,
+                        returnStdout: true
+                    ).trim()
+
+                    env.ECR_URI = "${env.ACCOUNT_ID}.dkr.ecr.${env.AWS_REGION}.amazonaws.com/${env.ECR_REPOSITORY}"
+                    env.IMAGE_TAG = "${env.BUILD_NUMBER}"
+                    env.IMAGE_URI = "${env.ECR_URI}:${env.IMAGE_TAG}"
+                }
+
+                sh '''
+                    docker build -t "$IMAGE_URI" .
+                    docker tag "$IMAGE_URI" "$ECR_URI:latest"
+                '''
+            }
+        }
+
+        stage('Push to ECR') {
+            steps {
+                sh '''
+                    aws ecr get-login-password --region "$AWS_REGION" |
+                    docker login --username AWS --password-stdin \
+                    "$ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+
+                    docker push "$IMAGE_URI"
+                    docker push "$ECR_URI:latest"
+                '''
+            }
+        }
+
+        stage('Update ECS Task') {
+            steps {
+                sh '''
+                    # Fetch current task definition
+                    aws ecs describe-task-definition \
+                        --task-definition "$TASK_FAMILY" \
+                        --region "$AWS_REGION" \
+                        --query taskDefinition \
+                        --output json > task-def.json
+
+                    # Update container image
+                    python3 - "$CONTAINER_NAME" "$IMAGE_URI" <<'PY'
+import json
+import sys
+
+container_name = sys.argv[1]
+image_uri = sys.argv[2]
+
+with open("task-def.json") as f:
+    task = json.load(f)
+
+for key in [
+    "taskDefinitionArn",
+    "revision",
+    "status",
+    "requiresAttributes",
+    "compatibilities",
+    "registeredAt",
+    "registeredBy",
+    "deregisteredAt",
+    "deregistrationInfo"
+]:
+    task.pop(key, None)
+
+for container in task["containerDefinitions"]:
+    if container["name"] == container_name:
+        container["image"] = image_uri
+        break
+else:
+    raise SystemExit(
+        f"Container '{container_name}' not found in task definition"
+    )
+
+with open("task-def.json", "w") as f:
+    json.dump(task, f, indent=2)
+
+print("Task definition updated with:", image_uri)
+PY
+
+                    # Register new task definition revision
+                    TASK_DEF_ARN=$(aws ecs register-task-definition \
+                        --cli-input-json file://task-def.json \
+                        --region "$AWS_REGION" \
+                        --query 'taskDefinition.taskDefinitionArn' \
+                        --output text)
+
+                    echo "New task definition: $TASK_DEF_ARN"
+                    echo "$TASK_DEF_ARN" > task-def-arn.txt
+                '''
+            }
+        }
+
+        stage('Deploy to ECS') {
+            steps {
+                sh '''
+                    TASK_DEF_ARN=$(cat task-def-arn.txt)
+
+                    aws ecs update-service \
+                        --cluster "$ECS_CLUSTER" \
+                        --service "$ECS_SERVICE" \
+                        --task-definition "$TASK_DEF_ARN" \
+                        --desired-count 1 \
+                        --region "$AWS_REGION"
+
+                    echo "Waiting for ECS deployment..."
+
+                    aws ecs wait services-stable \
+                        --cluster "$ECS_CLUSTER" \
+                        --services "$ECS_SERVICE" \
+                        --region "$AWS_REGION"
+
+                    echo "ECS deployment completed successfully."
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            emailext(
+                to: "${EMAIL_TO}",
+                subject: "SUCCESS: ${JOB_NAME} - Build #${BUILD_NUMBER}",
+                body: """
+                    Pipeline completed successfully.
+
+                    Job Name: ${JOB_NAME}
+                    Build Number: ${BUILD_NUMBER}
+                    Docker Image: ${IMAGE_URI}
+                    ECS Cluster: ${ECS_CLUSTER}
+                    ECS Service: ${ECS_SERVICE}
+                """
+            )
+        }
+
+        failure {
+            emailext(
+                to: "${EMAIL_TO}",
+                subject: "FAILED: ${JOB_NAME} - Build #${BUILD_NUMBER}",
+                body: """
+                    Pipeline failed.
+
+                    Job Name: ${JOB_NAME}
+                    Build Number: ${BUILD_NUMBER}
+
+                    Check Jenkins console output:
+                    ${BUILD_URL}
+                """
+            )
+        }
+    }
+}
