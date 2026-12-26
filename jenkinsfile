@@ -20,7 +20,7 @@ pipeline {
         ECS_SERVICE = 'flask-hello-world-service'
         TASK_FAMILY = 'flask-hello-world'
         CONTAINER_NAME = 'flask-hello-world'
-        EMAIL_TO = 'yogendraamarji7@gmail.com'
+        EMAIL_TO = 'your-email@example.com'
     }
 
     stages {
